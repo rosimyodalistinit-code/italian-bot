@@ -5,7 +5,15 @@ import os
 import psycopg
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    ErrorEvent,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+)
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from google import genai
@@ -30,6 +38,14 @@ SYSTEM = """Sei un tutor di italiano per uno studente russofono di livello A2.
 
 KB = InlineKeyboardMarkup(
     inline_keyboard=[[InlineKeyboardButton(text="🇷🇺 По-русски", callback_data="ru")]]
+)
+
+MENU = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="📚 Грамматика"), KeyboardButton(text="🔁 Повторить")],
+        [KeyboardButton(text="🗂 Темы"), KeyboardButton(text="🆕 Новый разговор")],
+    ],
+    resize_keyboard=True,
 )
 
 
@@ -62,12 +78,12 @@ def save(uid, role, text):
     run("INSERT INTO msgs(uid, role, text) VALUES(%s,%s,%s)", (uid, role, text))
 
 
-async def ask(contents, system):
+async def ask(contents, system=""):
     def call():
         return client.models.generate_content(
             model=MODEL,
             contents=contents,
-            config=types.GenerateContentConfig(system_instruction=system),
+            config=types.GenerateContentConfig(system_instruction=system or None),
         ).text
 
     return await asyncio.to_thread(call)
@@ -92,7 +108,7 @@ async def update_summary(uid):
         "новые слова и грамматика, которые изучал ученик, его частые ошибки.\n\n"
         f"Старая сводка:\n{old}\n\nНедавний диалог:\n{recent}"
     )
-    new = await ask([types.Content(role="user", parts=[types.Part(text=prompt)])], "")
+    new = await ask([types.Content(role="user", parts=[types.Part(text=prompt)])])
     run(
         "INSERT INTO mem(uid, summary) VALUES(%s,%s) "
         "ON CONFLICT (uid) DO UPDATE SET summary=EXCLUDED.summary",
@@ -100,14 +116,21 @@ async def update_summary(uid):
     )
 
 
+async def transcribe(audio: bytes):
+    parts = [
+        types.Part.from_bytes(data=audio, mime_type="audio/ogg"),
+        types.Part(text="Trascrivi esattamente questo messaggio vocale. Rispondi solo con la trascrizione."),
+    ]
+    return (await ask([types.Content(role="user", parts=parts)])).strip()
+
+
 @dp.message(Command("start"))
 async def start(m: Message):
     await m.answer(
-        "Ciao! 👋 Пиши мне по-итальянски, я отвечу и помогу.\n\n"
-        "/grammar <тема> — объяснение грамматики (например: /grammar di)\n"
-        "/repeat — фразы для повторения\n"
-        "/topics — что мы уже проходили\n"
-        "Кнопка 🇷🇺 под ответом — перевод на русский."
+        "Ciao! 👋 Пиши или говори мне по-итальянски, я отвечу и помогу.\n\n"
+        "Кнопка 🇷🇺 под ответом — перевод на русский.\n"
+        "Кнопки внизу: грамматика, повторение, темы и новый разговор.",
+        reply_markup=MENU,
     )
 
 
@@ -118,15 +141,46 @@ async def grammar(m: Message, command: CommandObject):
     await m.answer(await chat(m.from_user.id, text))
 
 
+@dp.message(F.text == "📚 Грамматика")
+async def grammar_button(m: Message):
+    await m.answer(
+        "Напиши вопрос по-русски, например: «почему здесь di?» "
+        "Или команду: /grammar артикли"
+    )
+
+
 @dp.message(Command("repeat"))
+@dp.message(F.text == "🔁 Повторить")
 async def repeat(m: Message):
     text = "Дай мне 2 короткие фразы из нашего разговора, чтобы повторить вслух, с переводом на русский."
     await m.answer(await chat(m.from_user.id, text), reply_markup=KB)
 
 
 @dp.message(Command("topics"))
+@dp.message(F.text == "🗂 Темы")
 async def topics(m: Message):
     await m.answer(get_summary(m.from_user.id) or "Пока ничего нет, давай поговорим!")
+
+
+@dp.message(Command("new"))
+@dp.message(F.text == "🆕 Новый разговор")
+async def new_conversation(m: Message):
+    uid = m.from_user.id
+    count = run("SELECT COUNT(*) FROM msgs WHERE uid=%s", (uid,), "one")[0]
+    if count:
+        await update_summary(uid)
+        run("DELETE FROM msgs WHERE uid=%s", (uid,))
+    text = "Inizia una nuova conversazione: salutami e proponi un argomento semplice."
+    await m.answer(await chat(uid, text), reply_markup=KB)
+
+
+@dp.message(F.voice)
+async def voice(m: Message):
+    file = await bot.get_file(m.voice.file_id)
+    buf = await bot.download_file(file.file_path)
+    text = await transcribe(buf.read())
+    await m.answer(f"🎤 {text}")
+    await m.answer(await chat(m.from_user.id, text), reply_markup=KB)
 
 
 @dp.message(F.text)
@@ -138,9 +192,19 @@ async def talk(m: Message):
 async def to_russian(c: CallbackQuery):
     text = c.message.text or ""
     prompt = f"Переведи на русский и выдели новые слова с переводом:\n\n{text}"
-    out = await ask([types.Content(role="user", parts=[types.Part(text=prompt)])], "")
+    out = await ask([types.Content(role="user", parts=[types.Part(text=prompt)])])
     await c.message.answer(out)
     await c.answer()
+
+
+@dp.error()
+async def on_error(event: ErrorEvent):
+    update = event.update
+    msg = update.message or (update.callback_query.message if update.callback_query else None)
+    if msg:
+        err = f"{type(event.exception).__name__}: {str(event.exception)[:200]}"
+        await msg.answer(f"⚠️ Ошибка: {err}")
+    return True
 
 
 async def on_startup(bot: Bot):
