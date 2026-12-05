@@ -21,7 +21,8 @@ from google.genai import types
 
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 DB_URL = os.environ["DATABASE_URL"]
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+FALLBACK = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
 BASE_URL = os.environ.get("BASE_URL") or os.environ["RENDER_EXTERNAL_URL"]
 SECRET = hashlib.sha256(TOKEN.encode()).hexdigest()[:32]
 
@@ -79,14 +80,25 @@ def save(uid, role, text):
 
 
 async def ask(contents, system=""):
-    def call():
-        return client.models.generate_content(
-            model=MODEL,
+    def call(model):
+        resp = client.models.generate_content(
+            model=model,
             contents=contents,
             config=types.GenerateContentConfig(system_instruction=system or None),
-        ).text
+        )
+        return (resp.text or "").strip() or "Scusa, non ho capito. Puoi ripetere?"
 
-    return await asyncio.to_thread(call)
+    last = None
+    for model, pause in ((MODEL, 0), (MODEL, 2), (FALLBACK, 0), (FALLBACK, 3)):
+        if pause:
+            await asyncio.sleep(pause)
+        try:
+            return await asyncio.to_thread(call, model)
+        except Exception as e:
+            if getattr(e, "code", None) not in (429, 500, 503, 504):
+                raise
+            last = e
+    raise last
 
 
 async def chat(uid, text):
