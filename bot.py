@@ -1,11 +1,15 @@
 import asyncio
 import hashlib
+import html
+import json
 import os
 
+import edge_tts
 import psycopg
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     ErrorEvent,
     InlineKeyboardButton,
@@ -21,8 +25,9 @@ from google.genai import types
 
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 DB_URL = os.environ["DATABASE_URL"]
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
-FALLBACK = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+FALLBACK = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.8-flash")
+VOICE = os.environ.get("TTS_VOICE", "it-IT-IsabellaNeural")
 BASE_URL = os.environ.get("BASE_URL") or os.environ["RENDER_EXTERNAL_URL"]
 SECRET = hashlib.sha256(TOKEN.encode()).hexdigest()[:32]
 
@@ -30,15 +35,23 @@ client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 bot = Bot(TOKEN)
 dp = Dispatcher()
 
-SYSTEM = """Sei un tutor di italiano per uno studente russofono di livello A2.
-- Conversa SOLO in italiano semplice (A2): frasi brevi, parole comuni, presente e passato prossimo.
-- Rispondi in 1-3 frasi e finisci sempre con una domanda semplice per continuare.
-- Se lo studente sbaglia, rispondi normalmente e poi aggiungi una riga: "✏️" con la forma corretta e una spiegazione brevissima IN RUSSO.
-- Se lo studente scrive in russo o fa una domanda di grammatica, rispondi IN RUSSO con 2-3 esempi in italiano.
-- Usa gli argomenti e le parole già studiate dal riassunto per ripassare."""
+SYSTEM_JSON = """Sei un tutor di italiano per uno studente russofono di livello A2.
+Rispondi SOLO con un oggetto JSON con questi campi:
+- "heard": il testo esatto dello studente (se è un messaggio vocale, trascrivilo)
+- "status": "errors" se il testo italiano dello studente ha errori di grammatica, vocabolario o ortografia; "ok" se è corretto; "skip" se lo studente scrive in russo o fa una domanda
+- "marked": (solo se status è "errors") il testo dello studente, con ogni parte sbagliata racchiusa in [[ ]]
+- "corrected": (solo se status è "errors") la frase corretta, con ogni correzione racchiusa in [[ ]]
+- "notes": (solo se status è "errors") spiegazione brevissima IN RUSSO di ogni errore, una riga per errore
+- "reply": la tua risposta in italiano semplice A2 (1-3 frasi, finisci con una domanda semplice). Se lo studente scrive in russo o fa una domanda di grammatica, rispondi IN RUSSO con 2-3 esempi in italiano.
+Usa il riassunto per ripassare argomenti e parole già studiate."""
+
+SYSTEM_PLAIN = """Sei un tutor di italiano per uno studente russofono di livello A2.
+- Conversa in italiano semplice (A2): frasi brevi, parole comuni.
+- Quando lo studente chiede una spiegazione, rispondi IN RUSSO con esempi in italiano.
+- Usa il riassunto per ripassare argomenti e parole già studiate."""
 
 KB = InlineKeyboardMarkup(
-    inline_keyboard=[[InlineKeyboardButton(text="🇷🇺 По-русски", callback_data="ru")]]
+    inline_keyboard=[[InlineKeyboardButton(text="🇷🇺 Перевести на русский", callback_data="ru")]]
 )
 
 MENU = ReplyKeyboardMarkup(
@@ -48,6 +61,12 @@ MENU = ReplyKeyboardMarkup(
     ],
     resize_keyboard=True,
 )
+
+
+def txt_kb(rid):
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="📝 Показать текст", callback_data=f"txt:{rid}")]]
+    )
 
 
 def run(sql, args=(), fetch=None):
@@ -61,6 +80,15 @@ def run(sql, args=(), fetch=None):
 
 run("CREATE TABLE IF NOT EXISTS msgs(id SERIAL PRIMARY KEY, uid BIGINT, role TEXT, text TEXT)")
 run("CREATE TABLE IF NOT EXISTS mem(uid BIGINT PRIMARY KEY, summary TEXT)")
+run("CREATE TABLE IF NOT EXISTS replies(id SERIAL PRIMARY KEY, uid BIGINT, text TEXT)")
+
+BG = set()
+
+
+def background(coro):
+    task = asyncio.create_task(coro)
+    BG.add(task)
+    task.add_done_callback(BG.discard)
 
 
 def get_summary(uid):
@@ -79,12 +107,19 @@ def save(uid, role, text):
     run("INSERT INTO msgs(uid, role, text) VALUES(%s,%s,%s)", (uid, role, text))
 
 
-async def ask(contents, system=""):
+def count_msgs(uid):
+    return run("SELECT COUNT(*) FROM msgs WHERE uid=%s", (uid,), "one")[0]
+
+
+async def ask(contents, system="", json_mode=False):
     def call(model):
         resp = client.models.generate_content(
             model=model,
             contents=contents,
-            config=types.GenerateContentConfig(system_instruction=system or None),
+            config=types.GenerateContentConfig(
+                system_instruction=system or None,
+                response_mime_type="application/json" if json_mode else None,
+            ),
         )
         return (resp.text or "").strip() or "Scusa, non ho capito. Puoi ripetere?"
 
@@ -101,14 +136,43 @@ async def ask(contents, system=""):
     raise last
 
 
+def parse(raw):
+    try:
+        d = json.loads(raw)
+        if isinstance(d, list):
+            d = d[0]
+        return d if isinstance(d, dict) else {"reply": raw}
+    except Exception:
+        return {"reply": raw}
+
+
+async def converse(uid, text=None, audio=None):
+    system = SYSTEM_JSON + f"\n\nRiassunto di cosa avete già fatto:\n{get_summary(uid) or '(niente ancora)'}"
+    contents = history(uid)
+    if audio:
+        parts = [
+            types.Part.from_bytes(data=audio, mime_type="audio/ogg"),
+            types.Part(text="(messaggio vocale dello studente: trascrivilo nel campo heard e rispondi)"),
+        ]
+    else:
+        parts = [types.Part(text=text)]
+    contents.append(types.Content(role="user", parts=parts))
+    d = parse(await ask(contents, system, json_mode=True))
+    d["reply"] = str(d.get("reply") or "Scusa, non ho capito. Puoi ripetere?")
+    save(uid, "user", str(d.get("heard") or text or "(vocale)"))
+    save(uid, "model", d["reply"])
+    if count_msgs(uid) % 10 == 0:
+        background(update_summary(uid))
+    return d
+
+
 async def chat(uid, text):
     save(uid, "user", text)
-    system = SYSTEM + f"\n\nRiassunto di cosa avete già fatto:\n{get_summary(uid) or '(niente ancora)'}"
+    system = SYSTEM_PLAIN + f"\n\nRiassunto di cosa avete già fatto:\n{get_summary(uid) or '(niente ancora)'}"
     answer = await ask(history(uid), system)
     save(uid, "model", answer)
-    n = run("SELECT COUNT(*) FROM msgs WHERE uid=%s", (uid,), "one")[0]
-    if n % 10 == 0:
-        await update_summary(uid)
+    if count_msgs(uid) % 10 == 0:
+        background(update_summary(uid))
     return answer
 
 
@@ -128,20 +192,49 @@ async def update_summary(uid):
     )
 
 
-async def transcribe(audio: bytes):
-    parts = [
-        types.Part.from_bytes(data=audio, mime_type="audio/ogg"),
-        types.Part(text="Trascrivi esattamente questo messaggio vocale. Rispondi solo con la trascrizione."),
-    ]
-    return (await ask([types.Content(role="user", parts=parts)])).strip()
+def fmt(s, tag):
+    s = str(s)
+    if s.count("[[") != s.count("]]"):
+        s = s.replace("[[", "").replace("]]", "")
+    s = html.escape(s, quote=False)
+    return s.replace("[[", f"<{tag}>").replace("]]", f"</{tag}>")
+
+
+async def send_correction(m: Message, d):
+    status = d.get("status")
+    if status == "errors" and d.get("marked") and d.get("corrected"):
+        text = (
+            "✏️ <b>Как правильно сказать:</b>\n\n"
+            f"🔴 {fmt(d['marked'], 's')}\n"
+            f"✅ {fmt(d['corrected'], 'b')}"
+        )
+        notes = d.get("notes")
+        if isinstance(notes, list):
+            notes = "\n".join(str(n) for n in notes)
+        if notes:
+            text += f"\n\n💡 {html.escape(str(notes), quote=False)}"
+        await m.answer(text, parse_mode="HTML")
+    elif status == "ok":
+        await m.answer("✅ Всё правильно!")
+
+
+async def tts(text):
+    audio = b""
+    async for chunk in edge_tts.Communicate(text[:900], VOICE).stream():
+        if chunk["type"] == "audio":
+            audio += chunk["data"]
+    if not audio:
+        raise RuntimeError("empty audio")
+    return audio
 
 
 @dp.message(Command("start"))
 async def start(m: Message):
     await m.answer(
-        "Ciao! 👋 Пиши или говори мне по-итальянски, я отвечу и помогу.\n\n"
-        "Кнопка 🇷🇺 под ответом — перевод на русский.\n"
-        "Кнопки внизу: грамматика, повторение, темы и новый разговор.",
+        "Ciao! 👋 Пиши или говори мне по-итальянски.\n\n"
+        "• Сначала я покажу, как правильно сказать, потом отвечу.\n"
+        "• На голосовое отвечаю голосом: кнопка 📝 покажет текст.\n"
+        "• Кнопка 🇷🇺 переводит мой ответ на русский.",
         reply_markup=MENU,
     )
 
@@ -178,8 +271,7 @@ async def topics(m: Message):
 @dp.message(F.text == "🆕 Новый разговор")
 async def new_conversation(m: Message):
     uid = m.from_user.id
-    count = run("SELECT COUNT(*) FROM msgs WHERE uid=%s", (uid,), "one")[0]
-    if count:
+    if count_msgs(uid):
         await update_summary(uid)
         run("DELETE FROM msgs WHERE uid=%s", (uid,))
     text = "Inizia una nuova conversazione: salutami e proponi un argomento semplice."
@@ -188,22 +280,47 @@ async def new_conversation(m: Message):
 
 @dp.message(F.voice)
 async def voice(m: Message):
+    await bot.send_chat_action(m.chat.id, "record_voice")
     file = await bot.get_file(m.voice.file_id)
     buf = await bot.download_file(file.file_path)
-    text = await transcribe(buf.read())
-    await m.answer(f"🎤 {text}")
-    await m.answer(await chat(m.from_user.id, text), reply_markup=KB)
+    d = await converse(m.from_user.id, audio=buf.read())
+    await send_correction(m, d)
+    reply = d["reply"]
+    try:
+        audio = await tts(reply)
+        rid = run(
+            "INSERT INTO replies(uid, text) VALUES(%s,%s) RETURNING id",
+            (m.from_user.id, reply),
+            "one",
+        )[0]
+        await m.answer_voice(BufferedInputFile(audio, filename="reply.mp3"), reply_markup=txt_kb(rid))
+    except Exception:
+        await m.answer("🔇 Голос не получился, вот текст:\n\n" + reply, reply_markup=KB)
 
 
 @dp.message(F.text)
 async def talk(m: Message):
-    await m.answer(await chat(m.from_user.id, m.text), reply_markup=KB)
+    await bot.send_chat_action(m.chat.id, "typing")
+    d = await converse(m.from_user.id, text=m.text)
+    await send_correction(m, d)
+    await m.answer(d["reply"], reply_markup=KB)
+
+
+@dp.callback_query(F.data.startswith("txt:"))
+async def show_text(c: CallbackQuery):
+    r = run("SELECT text FROM replies WHERE id=%s", (int(c.data.split(":")[1]),), "one")
+    await c.message.answer(r[0] if r else "Текст не найден.", reply_markup=KB)
+    await c.answer()
 
 
 @dp.callback_query(F.data == "ru")
 async def to_russian(c: CallbackQuery):
     text = c.message.text or ""
-    prompt = f"Переведи на русский и выдели новые слова с переводом:\n\n{text}"
+    prompt = (
+        "Переведи на русский этот текст преподавателя итальянского. "
+        "Потом добавь строку «Новые слова:» и перечисли до 5 слов или выражений "
+        f"из этого текста с переводом.\n\n{text}"
+    )
     out = await ask([types.Content(role="user", parts=[types.Part(text=prompt)])])
     await c.message.answer(out)
     await c.answer()
